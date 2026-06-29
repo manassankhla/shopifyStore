@@ -13,6 +13,7 @@ export type Product = {
   productUrl: string;
   checkoutUrl: string;
   variantId: string;
+  variantGid: string;
 };
 
 const PRODUCT_FIELDS = `
@@ -62,7 +63,8 @@ function mapProduct(node: {
   variants: { edges: Array<{ node: { id: string; price: string } }> };
 }): Product {
   const storeDomain = getShopifyStoreDomain();
-  const variantId = getNumericId(node.variants.edges[0]?.node.id);
+  const variantGid = node.variants.edges[0]?.node.id ?? "";
+  const variantId = getNumericId(variantGid);
   const productUrl = `https://${storeDomain}/products/${node.handle}`;
   const images = [
     ...(node.featuredImage?.url ? [node.featuredImage.url] : []),
@@ -84,6 +86,7 @@ function mapProduct(node: {
       ? `https://${storeDomain}/cart/${variantId}:1?storefront=true`
       : productUrl,
     variantId,
+    variantGid,
   };
 }
 
@@ -169,24 +172,7 @@ export async function getProducts(query?: string): Promise<Product[]> {
     return listAllProducts();
   }
 
-  const matches = await searchProducts(query!.trim());
-
-  if (matches.length === 1) {
-    return matches;
-  }
-
-  if (matches.length >= 4) {
-    return matches;
-  }
-
-  const catalog = await listAllProducts();
-  const productsById = new Map<string, Product>();
-
-  for (const product of [...matches, ...catalog]) {
-    productsById.set(product.id, product);
-  }
-
-  return Array.from(productsById.values()).slice(0, 4);
+  return searchProducts(query!.trim());
 }
 
 export async function getFeaturedProducts(limit = 8): Promise<Product[]> {
@@ -199,6 +185,65 @@ export async function getProductsUnderPrice(maxPrice: number): Promise<Product[]
   return products
     .filter((product) => Number(product.price) <= maxPrice)
     .slice(0, 8);
+}
+
+export type ProductFilter = {
+  query?: string;
+  tag?: string;
+  vendor?: string;
+  maxPrice?: number;
+  minPrice?: number;
+  limit?: number;
+};
+
+function matchesFilter(product: Product, filter: ProductFilter) {
+  const query = filter.query?.trim().toLowerCase();
+  const tag = filter.tag?.trim().toLowerCase();
+  const vendor = filter.vendor?.trim().toLowerCase();
+  const price = Number(product.price);
+
+  if (query) {
+    const searchableText = [
+      product.title,
+      product.description,
+      product.brand,
+      product.handle,
+      product.tags.join(" "),
+    ]
+      .join(" ")
+      .toLowerCase();
+
+    if (!searchableText.includes(query)) {
+      return false;
+    }
+  }
+
+  if (tag && !product.tags.some((productTag) => productTag.toLowerCase() === tag)) {
+    return false;
+  }
+
+  if (vendor && product.brand.toLowerCase() !== vendor) {
+    return false;
+  }
+
+  if (typeof filter.maxPrice === "number" && price > filter.maxPrice) {
+    return false;
+  }
+
+  if (typeof filter.minPrice === "number" && price < filter.minPrice) {
+    return false;
+  }
+
+  return true;
+}
+
+export async function filterProducts(filter: ProductFilter): Promise<Product[]> {
+  const limit = filter.limit ?? 12;
+  const candidates = filter.query?.trim()
+    ? await searchProducts(filter.query.trim(), 50)
+    : await listAllProducts(50);
+
+  return candidates.filter((product) => matchesFilter(product, filter)).slice(0, limit);
 }
 
 export async function getProductsByTag(tag: string): Promise<Product[]> {

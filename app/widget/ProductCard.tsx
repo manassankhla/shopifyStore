@@ -13,6 +13,7 @@ type Product = {
   productUrl: string;
   checkoutUrl: string;
   variantId: string;
+  variantGid: string;
 };
 
 function formatPrice(price: string) {

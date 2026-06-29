@@ -15,6 +15,7 @@ type Product = {
   productUrl: string;
   checkoutUrl: string;
   variantId: string;
+  variantGid: string;
 };
 
 export default function ProductGrid({ products }: { products: Product[] }) {

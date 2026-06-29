@@ -181,7 +181,8 @@ export function createProductWidgetHtml() {
         gap: 7px;
       }
 
-      a {
+      a,
+      .action-button {
         border: 1px solid rgba(255, 255, 255, 0.22);
         border-radius: 8px;
         color: #f6f6f6;
@@ -193,7 +194,16 @@ export function createProductWidgetHtml() {
         text-decoration: none;
       }
 
-      .checkout {
+      .action-button {
+        background: transparent;
+        cursor: pointer;
+        height: auto;
+        justify-content: center;
+        line-height: 1.2;
+        width: auto;
+      }
+
+      .primary-action {
         background: #f6f6f6;
         color: #202020;
       }
@@ -267,6 +277,82 @@ export function createProductWidgetHtml() {
         gap: 8px;
       }
 
+      .cart {
+        margin-top: 12px;
+      }
+
+      .cart-list {
+        display: grid;
+        gap: 10px;
+      }
+
+      .cart-line {
+        align-items: center;
+        background: #1c1c1c;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 12px;
+        display: grid;
+        gap: 10px;
+        grid-template-columns: 58px minmax(0, 1fr) auto;
+        padding: 8px;
+      }
+
+      .cart-image {
+        aspect-ratio: 1 / 1;
+        background: #f7f7f7;
+        border-radius: 8px;
+        object-fit: cover;
+        width: 100%;
+      }
+
+      .cart-title {
+        font-size: 13px;
+        font-weight: 750;
+        margin: 0;
+      }
+
+      .cart-meta {
+        color: #a3a3a3;
+        font-size: 12px;
+        margin: 3px 0 0;
+      }
+
+      .quantity {
+        align-items: center;
+        display: flex;
+        gap: 6px;
+        justify-content: flex-end;
+      }
+
+      .cart-button {
+        background: #333;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        border-radius: 8px;
+        color: #f6f6f6;
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 750;
+        height: 30px;
+        width: 30px;
+      }
+
+      .remove-button {
+        width: auto;
+      }
+
+      .cart-footer {
+        align-items: center;
+        display: flex;
+        gap: 12px;
+        justify-content: space-between;
+        margin-top: 12px;
+      }
+
+      .cart-total {
+        font-size: 18px;
+        font-weight: 850;
+      }
+
       @media (max-width: 520px) {
         main {
           padding: 10px;
@@ -294,6 +380,10 @@ export function createProductWidgetHtml() {
     <main id="root"></main>
     <script>
       const root = document.getElementById("root");
+      const CART_ID_STORAGE_KEY = "shopify:mcp:cart-id";
+      let currentProducts = [];
+      let currentCart = null;
+      let attemptedCartRestore = false;
 
       function escapeHtml(value) {
         return String(value ?? "").replace(/[&<>"']/g, (char) => ({
@@ -329,6 +419,58 @@ export function createProductWidgetHtml() {
         return [];
       }
 
+      function getCartPayload(source) {
+        if (source?.cart) {
+          return source.cart;
+        }
+
+        if (source?._meta?.cart) {
+          return source._meta.cart;
+        }
+
+        return null;
+      }
+
+      function getCartFromGlobals() {
+        const openai = window.openai ?? {};
+        const sources = [
+          openai.toolOutput,
+          openai.widgetData,
+          openai.structuredContent,
+          openai.toolResponse?.structuredContent,
+          openai.toolResponseMetadata?.call_tool_result?.structuredContent,
+          openai.toolResponseMetadata?.mcp_tool_result?.structuredContent,
+        ];
+
+        for (const source of sources) {
+          const cart = getCartPayload(source);
+
+          if (cart) {
+            return cart;
+          }
+        }
+
+        return null;
+      }
+
+      function getStoredCartId() {
+        try {
+          return window.localStorage?.getItem(CART_ID_STORAGE_KEY) || "";
+        } catch {
+          return "";
+        }
+      }
+
+      function setStoredCartId(cartId) {
+        try {
+          if (cartId) {
+            window.localStorage?.setItem(CART_ID_STORAGE_KEY, cartId);
+          } else {
+            window.localStorage?.removeItem(CART_ID_STORAGE_KEY);
+          }
+        } catch {}
+      }
+
       function money(value) {
         const numeric = Number(value);
 
@@ -341,6 +483,69 @@ export function createProductWidgetHtml() {
 
       function notifyHeight() {
         window.openai?.notifyIntrinsicHeight?.(document.body.scrollHeight);
+      }
+
+      async function callTool(name, args) {
+        if (!window.openai?.callTool) {
+          throw new Error("Tool calls are not available in this ChatGPT client.");
+        }
+
+        const result = await window.openai.callTool(name, args);
+        const cart =
+          getCartPayload(result?.structuredContent) ??
+          getCartPayload(result) ??
+          getCartPayload(result?._meta);
+
+        if (cart?.id) {
+          currentCart = cart;
+          setStoredCartId(cart.id);
+          renderProductsAndCart();
+        }
+
+        return result;
+      }
+
+      async function addProductToCart(productIndex) {
+        const product = currentProducts[productIndex];
+
+        if (!product) {
+          return;
+        }
+
+        const merchandiseId = product.variantGid || product.variantId;
+        const cartId = getStoredCartId();
+        await callTool("add_to_cart", {
+          merchandiseId,
+          cartId: cartId || undefined,
+          quantity: 1,
+        });
+      }
+
+      async function updateLine(lineIndex, quantity) {
+        const line = currentCart?.lines?.[lineIndex];
+
+        if (!currentCart?.id || !line) {
+          return;
+        }
+
+        await callTool("update_cart_quantity", {
+          cartId: currentCart.id,
+          lineId: line.id,
+          quantity,
+        });
+      }
+
+      async function removeLine(lineIndex) {
+        const line = currentCart?.lines?.[lineIndex];
+
+        if (!currentCart?.id || !line) {
+          return;
+        }
+
+        await callTool("remove_from_cart", {
+          cartId: currentCart.id,
+          lineId: line.id,
+        });
       }
 
       function scrollCarousel(direction) {
@@ -368,7 +573,6 @@ export function createProductWidgetHtml() {
         const description = escapeHtml(product.description || "No description is available for this product.");
         const handle = product.handle ?? "";
         const productUrl = escapeHtml(product.productUrl || ("https://manas-testing.myshopify.com/products/" + encodeURIComponent(handle)));
-        const checkoutUrl = escapeHtml(product.checkoutUrl || productUrl);
         const tags = Array.isArray(product.tags) ? product.tags.slice(0, 4) : [];
         const images = getImages(product);
         const mainImage = escapeHtml(images[0] || product.image || "");
@@ -387,7 +591,7 @@ export function createProductWidgetHtml() {
               '<p class="detail-description">' + description + '</p>' +
               '<div class="tags">' + tags.map((tag) => '<span class="tag">' + escapeHtml(tag) + '</span>').join("") + '</div>' +
               '<div><span class="price">' + money(product.price) + '</span></div>' +
-              '<div class="detail-actions"><a href="' + productUrl + '" target="_blank" rel="noopener noreferrer">View product</a><a class="checkout" href="' + checkoutUrl + '" target="_blank" rel="noopener noreferrer">Checkout</a></div>' +
+              '<div class="detail-actions"><a href="' + productUrl + '" target="_blank" rel="noopener noreferrer">View product</a><button class="action-button primary-action" type="button" data-add-index="0">Add to Cart</button></div>' +
             '</div>' +
           '</section>';
 
@@ -398,63 +602,135 @@ export function createProductWidgetHtml() {
         notifyHeight();
       }
 
-      function render() {
-        const products = getProducts();
+      function renderCart() {
+        if (!currentCart) {
+          return "";
+        }
+
+        const lines = Array.isArray(currentCart.lines) ? currentCart.lines : [];
+        const checkoutUrl = escapeHtml(currentCart.checkoutUrl || "");
+
+        return '<section class="shell cart">' +
+          '<div class="header"><div><p class="eyebrow">Cart</p><h1>' + (lines.length ? 'Your cart' : 'Your cart is empty') + '</h1></div></div>' +
+          '<div class="cart-list">' +
+            lines.map((line, index) => {
+              const image = escapeHtml(line.image || "");
+              const title = escapeHtml(line.title);
+              const variant = line.variantTitle && line.variantTitle !== "Default Title" ? escapeHtml(line.variantTitle) : "";
+
+              return '<div class="cart-line">' +
+                (image ? '<img class="cart-image" src="' + image + '" alt="' + title + '" />' : '<div class="cart-image"></div>') +
+                '<div><p class="cart-title">' + title + '</p><p class="cart-meta">' + variant + ' ' + money(line.lineTotal) + '</p></div>' +
+                '<div class="quantity">' +
+                  '<button class="cart-button" type="button" data-line-dec="' + index + '">-</button>' +
+                  '<span>' + line.quantity + '</span>' +
+                  '<button class="cart-button" type="button" data-line-inc="' + index + '">+</button>' +
+                  '<button class="cart-button remove-button" type="button" data-line-remove="' + index + '">Remove</button>' +
+                '</div>' +
+              '</div>';
+            }).join("") +
+          '</div>' +
+          '<div class="cart-footer"><span class="cart-total">Total ' + money(currentCart.total) + '</span>' +
+            (checkoutUrl ? '<a class="primary-action" href="' + checkoutUrl + '" target="_blank" rel="noopener noreferrer">Checkout</a>' : '') +
+          '</div>' +
+        '</section>';
+      }
+
+      function bindActions() {
+        for (const button of root.querySelectorAll("button[data-add-index]")) {
+          button.addEventListener("click", () => addProductToCart(Number(button.dataset.addIndex)));
+        }
+
+        for (const button of root.querySelectorAll("button[data-line-inc]")) {
+          button.addEventListener("click", () => {
+            const line = currentCart?.lines?.[Number(button.dataset.lineInc)];
+            if (line) updateLine(Number(button.dataset.lineInc), line.quantity + 1);
+          });
+        }
+
+        for (const button of root.querySelectorAll("button[data-line-dec]")) {
+          button.addEventListener("click", () => {
+            const line = currentCart?.lines?.[Number(button.dataset.lineDec)];
+            if (line) updateLine(Number(button.dataset.lineDec), line.quantity - 1);
+          });
+        }
+
+        for (const button of root.querySelectorAll("button[data-line-remove]")) {
+          button.addEventListener("click", () => removeLine(Number(button.dataset.lineRemove)));
+        }
+      }
+
+      function renderProductsAndCart() {
+        const products = currentProducts;
+        let productHtml = "";
 
         if (!products.length) {
-          root.innerHTML = '<section class="shell"><p class="empty">No products to show.</p></section>';
+          productHtml = '<section class="shell"><p class="empty">No products to show.</p></section>';
+        } else if (products.length === 1) {
+          renderProductDetail(products[0]);
+          root.insertAdjacentHTML("beforeend", renderCart());
+          bindActions();
           notifyHeight();
           return;
-        }
-
-        if (products.length === 1) {
-          renderProductDetail(products[0]);
-          return;
-        }
-
-        root.innerHTML =
-          '<section class="shell">' +
-            '<div class="header">' +
-              '<div><p class="eyebrow">Shopify catalog</p><h1>Featured products</h1></div>' +
-              '<div class="controls">' +
-                '<button type="button" aria-label="Previous products" data-dir="-1">&lsaquo;</button>' +
-                '<button type="button" aria-label="Next products" data-dir="1">&rsaquo;</button>' +
+        } else {
+          productHtml =
+            '<section class="shell">' +
+              '<div class="header">' +
+                '<div><p class="eyebrow">Shopify catalog</p><h1>Featured products</h1></div>' +
+                '<div class="controls">' +
+                  '<button type="button" aria-label="Previous products" data-dir="-1">&lsaquo;</button>' +
+                  '<button type="button" aria-label="Next products" data-dir="1">&rsaquo;</button>' +
+                '</div>' +
               '</div>' +
-            '</div>' +
-            '<div class="carousel">' +
-              products.map((product) => {
-                const title = escapeHtml(product.title);
-                const image = escapeHtml(product.image);
-                const brand = escapeHtml(product.brand || "Shopify");
-                const handle = product.handle ?? "";
-                const productUrl = escapeHtml(product.productUrl || ("https://manas-testing.myshopify.com/products/" + encodeURIComponent(handle)));
-                const checkoutUrl = escapeHtml(product.checkoutUrl || productUrl);
-                const tags = Array.isArray(product.tags) ? product.tags.slice(0, 3) : [];
+              '<div class="carousel">' +
+                products.map((product, index) => {
+                  const title = escapeHtml(product.title);
+                  const image = escapeHtml(product.image);
+                  const brand = escapeHtml(product.brand || "Shopify");
+                  const handle = product.handle ?? "";
+                  const productUrl = escapeHtml(product.productUrl || ("https://manas-testing.myshopify.com/products/" + encodeURIComponent(handle)));
+                  const tags = Array.isArray(product.tags) ? product.tags.slice(0, 3) : [];
 
-                return '<article class="card">' +
-                  '<div class="media">' +
-                    (image ? '<img class="image" src="' + image + '" alt="' + title + '" />' : '<div class="image"></div>') +
-                    '<span class="badge">' + money(product.price) + '</span>' +
-                  '</div>' +
-                  '<div class="content">' +
-                    '<div><h2>' + title + '</h2><p class="brand">' + brand + '</p></div>' +
-                    '<div class="tags">' + tags.map((tag) => '<span class="tag">' + escapeHtml(tag) + '</span>').join("") + '</div>' +
-                    '<div class="footer"><span class="price">' + money(product.price) + '</span><div class="actions"><a href="' + productUrl + '" target="_blank" rel="noopener noreferrer">View</a><a class="checkout" href="' + checkoutUrl + '" target="_blank" rel="noopener noreferrer">Checkout</a></div></div>' +
-                  '</div>' +
-                '</article>';
-              }).join("") +
-            '</div>' +
-          '</section>';
+                  return '<article class="card">' +
+                    '<div class="media">' +
+                      (image ? '<img class="image" src="' + image + '" alt="' + title + '" />' : '<div class="image"></div>') +
+                      '<span class="badge">' + money(product.price) + '</span>' +
+                    '</div>' +
+                    '<div class="content">' +
+                      '<div><h2>' + title + '</h2><p class="brand">' + brand + '</p></div>' +
+                      '<div class="tags">' + tags.map((tag) => '<span class="tag">' + escapeHtml(tag) + '</span>').join("") + '</div>' +
+                      '<div class="footer"><span class="price">' + money(product.price) + '</span><div class="actions"><a href="' + productUrl + '" target="_blank" rel="noopener noreferrer">View</a><button class="action-button primary-action" type="button" data-add-index="' + index + '">Add to Cart</button></div></div>' +
+                    '</div>' +
+                  '</article>';
+                }).join("") +
+              '</div>' +
+            '</section>';
+        }
+
+        root.innerHTML = productHtml + renderCart();
 
         for (const button of root.querySelectorAll("button[data-dir]")) {
           button.addEventListener("click", () => scrollCarousel(Number(button.dataset.dir)));
         }
+
+        bindActions();
 
         for (const image of root.querySelectorAll("img")) {
           image.addEventListener("load", notifyHeight, { once: true });
         }
 
         notifyHeight();
+      }
+
+      function render() {
+        currentProducts = getProducts();
+        currentCart = getCartFromGlobals() ?? currentCart;
+        renderProductsAndCart();
+
+        if (!currentCart && !attemptedCartRestore && getStoredCartId()) {
+          attemptedCartRestore = true;
+          callTool("view_cart", { cartId: getStoredCartId() }).catch(() => {});
+        }
       }
 
       window.addEventListener("openai:set_globals", render, { passive: true });

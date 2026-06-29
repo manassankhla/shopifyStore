@@ -10,6 +10,13 @@ import {
 import { buildProductToolResult } from "@/lib/product-tool-result";
 import { createProductWidgetHtml } from "@/lib/product-widget-html";
 import {
+  addToCart,
+  getCart,
+  removeFromCart,
+  updateCartQuantity,
+} from "@/lib/cart";
+import {
+  filterProducts,
   getFeaturedProducts,
   getProductForCheckout,
   getProducts,
@@ -50,6 +57,73 @@ const priceFilterSchema = z.object({
     .describe("Maximum product price in USD, such as 500 or 1000."),
 });
 
+const productFilterSchema = z.object({
+  query: z
+    .string()
+    .optional()
+    .describe("Optional keyword such as headphones, snowboard, speaker, title text, handle text, or description text."),
+  tag: z
+    .string()
+    .optional()
+    .describe("Optional exact Shopify tag, such as Winter, Sport, audio, or wireless."),
+  vendor: z
+    .string()
+    .optional()
+    .describe("Optional exact Shopify vendor/brand name."),
+  minPrice: z
+    .number()
+    .positive()
+    .optional()
+    .describe("Optional minimum product price."),
+  maxPrice: z
+    .number()
+    .positive()
+    .optional()
+    .describe("Optional maximum product price."),
+  limit: z
+    .number()
+    .int()
+    .positive()
+    .max(20)
+    .optional()
+    .describe("Maximum number of products to return. Defaults to 12."),
+});
+
+const addToCartSchema = z.object({
+  merchandiseId: z
+    .string()
+    .describe("The Shopify ProductVariant ID to add. Accepts either a numeric ID or a gid://shopify/ProductVariant/... ID."),
+  cartId: z
+    .string()
+    .optional()
+    .describe("Existing Shopify cart ID. Omit this to create a cart automatically."),
+  quantity: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("Quantity to add. Defaults to 1."),
+});
+
+const cartIdSchema = z.object({
+  cartId: z.string().describe("The Shopify Storefront cart ID."),
+});
+
+const updateCartQuantitySchema = z.object({
+  cartId: z.string().describe("The Shopify Storefront cart ID."),
+  lineId: z.string().describe("The cart line ID to update."),
+  quantity: z
+    .number()
+    .int()
+    .min(0)
+    .describe("New quantity. If 0, the line is removed."),
+});
+
+const removeFromCartSchema = z.object({
+  cartId: z.string().describe("The Shopify Storefront cart ID."),
+  lineId: z.string().describe("The cart line ID to remove."),
+});
+
 const productOutputSchema = z.object({
   count: z.number(),
   label: z.string(),
@@ -67,8 +141,36 @@ const productOutputSchema = z.object({
       productUrl: z.string(),
       checkoutUrl: z.string(),
       variantId: z.string(),
+      variantGid: z.string(),
     })
   ),
+});
+
+const cartLineSchema = z.object({
+  id: z.string(),
+  merchandiseId: z.string(),
+  title: z.string(),
+  variantTitle: z.string(),
+  handle: z.string(),
+  image: z.string(),
+  quantity: z.number(),
+  price: z.string(),
+  lineTotal: z.string(),
+  currencyCode: z.string(),
+});
+
+const cartOutputSchema = z.object({
+  label: z.string(),
+  cart: z
+    .object({
+      id: z.string(),
+      checkoutUrl: z.string(),
+      totalQuantity: z.number(),
+      total: z.string(),
+      currencyCode: z.string(),
+      lines: z.array(cartLineSchema),
+    })
+    .nullable(),
 });
 
 async function runProductTool(query?: string) {
@@ -88,6 +190,26 @@ async function runCheckoutTool(query: string) {
     : `No checkout product found for ${query}.`;
 
   return { products, label };
+}
+
+function buildCartToolResult(cart: Awaited<ReturnType<typeof getCart>>, label: string) {
+  const structuredContent = {
+    label,
+    cart,
+  };
+
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: label,
+      },
+    ],
+    structuredContent,
+    _meta: {
+      cart,
+    },
+  };
 }
 
 const handler = createMcpHandler(
@@ -149,7 +271,7 @@ const handler = createMcpHandler(
     registerProductTool(
       "search_products",
       "Search Products",
-      "Search or browse the Shopify catalog in an interactive grid widget. Use query 'all' or 'all products' to list everything.",
+      "Search Shopify products by keyword and return only actual Shopify matches. Use query 'all' or 'all products' to list everything.",
       requiredQuerySchema,
       async (args) => runProductTool(args.query as string)
     );
@@ -165,7 +287,7 @@ const handler = createMcpHandler(
     registerProductTool(
       "show_products",
       "Show Products",
-      "Show products from the Shopify catalog in an interactive grid widget. Omit query or pass 'all' to list the full catalog.",
+      "Show exact Shopify product matches in the widget. Omit query or pass 'all' to list the full catalog.",
       optionalQuerySchema,
       async (args) => runProductTool(args.query as string | undefined)
     );
@@ -195,6 +317,35 @@ const handler = createMcpHandler(
         return {
           products,
           label: `Showing ${products.length} products under $${maxPrice}.`,
+        };
+      }
+    );
+
+    registerProductTool(
+      "filter_products",
+      "Filter Products",
+      "Search and filter Shopify products by keyword, exact tag, exact vendor, min price, and max price. Use this for requests like headphones under $100.",
+      productFilterSchema,
+      async (args) => {
+        const products = await filterProducts({
+          query: args.query as string | undefined,
+          tag: args.tag as string | undefined,
+          vendor: args.vendor as string | undefined,
+          minPrice: args.minPrice as number | undefined,
+          maxPrice: args.maxPrice as number | undefined,
+          limit: args.limit as number | undefined,
+        });
+        const labelParts = [
+          args.query ? `"${args.query}"` : "products",
+          args.tag ? `tagged ${args.tag}` : "",
+          args.vendor ? `from ${args.vendor}` : "",
+          args.minPrice ? `from $${args.minPrice}` : "",
+          args.maxPrice ? `under $${args.maxPrice}` : "",
+        ].filter(Boolean);
+
+        return {
+          products,
+          label: `Showing ${products.length} ${labelParts.join(" ")}.`,
         };
       }
     );
@@ -237,6 +388,110 @@ const handler = createMcpHandler(
       requiredQuerySchema,
       async (args) => runCheckoutTool(args.query as string)
     );
+
+    server.registerTool(
+      "add_to_cart",
+      {
+        title: "Add To Cart",
+        description:
+          "Add a product variant to the Shopify cart. If cartId is omitted, create the cart automatically.",
+        inputSchema: addToCartSchema,
+        outputSchema: cartOutputSchema,
+        annotations: {
+          readOnlyHint: false,
+        },
+        _meta: widgetMeta,
+      },
+      async (args) => {
+        const cart = await addToCart({
+          cartId: args.cartId as string | undefined,
+          merchandiseId: args.merchandiseId as string,
+          quantity: (args.quantity as number | undefined) ?? 1,
+        });
+
+        return buildCartToolResult(
+          cart,
+          `Added item to cart. Cart now has ${cart.totalQuantity} item${cart.totalQuantity === 1 ? "" : "s"}.`
+        );
+      }
+    );
+
+    server.registerTool(
+      "view_cart",
+      {
+        title: "View Cart",
+        description: "View the current Shopify cart with items, quantities, totals, and checkout URL.",
+        inputSchema: cartIdSchema,
+        outputSchema: cartOutputSchema,
+        annotations: {
+          readOnlyHint: true,
+        },
+        _meta: widgetMeta,
+      },
+      async (args) => {
+        const cart = await getCart(args.cartId as string);
+
+        return buildCartToolResult(
+          cart,
+          cart
+            ? `Cart has ${cart.totalQuantity} item${cart.totalQuantity === 1 ? "" : "s"}.`
+            : "Cart was not found."
+        );
+      }
+    );
+
+    server.registerTool(
+      "update_cart_quantity",
+      {
+        title: "Update Cart Quantity",
+        description:
+          "Update a Shopify cart line quantity. Passing 0 removes the product from the cart.",
+        inputSchema: updateCartQuantitySchema,
+        outputSchema: cartOutputSchema,
+        annotations: {
+          readOnlyHint: false,
+        },
+        _meta: widgetMeta,
+      },
+      async (args) => {
+        const cart = await updateCartQuantity({
+          cartId: args.cartId as string,
+          lineId: args.lineId as string,
+          quantity: args.quantity as number,
+        });
+
+        return buildCartToolResult(
+          cart,
+          `Updated cart. Cart now has ${cart.totalQuantity} item${cart.totalQuantity === 1 ? "" : "s"}.`
+        );
+      }
+    );
+
+    server.registerTool(
+      "remove_from_cart",
+      {
+        title: "Remove From Cart",
+        description: "Remove a product line from the Shopify cart.",
+        inputSchema: removeFromCartSchema,
+        outputSchema: cartOutputSchema,
+        annotations: {
+          readOnlyHint: false,
+        },
+        _meta: widgetMeta,
+      },
+      async (args) => {
+        const cart = await removeFromCart({
+          cartId: args.cartId as string,
+          lineId: args.lineId as string,
+        });
+
+        return buildCartToolResult(
+          cart,
+          `Removed item from cart. Cart now has ${cart.totalQuantity} item${cart.totalQuantity === 1 ? "" : "s"}.`
+        );
+      }
+    );
+
   },
   {
     serverInfo: {
@@ -244,7 +499,7 @@ const handler = createMcpHandler(
       version: "1.0.0",
     },
     instructions:
-      "Always call a product tool for catalog requests. Do not list products in markdown tables. The widget shows the catalog.",
+      "Always call a product tool for catalog requests. For filtered requests involving price, tag, vendor, or specific constraints, prefer filter_products. Do not add extra products that were not returned by the tool. Do not list products in markdown tables. The widget shows exactly the products in structuredContent.",
   }
 );
 
